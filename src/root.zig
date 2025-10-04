@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const MicroAssemblerError = error{
     BadInput,
     RegisterOutOfBound,
+    JumpOutOfBounds,
 };
 
 const Instruction = enum {
@@ -37,6 +38,8 @@ const MicroAssembler = struct {
     b: i64,
     c: i64,
     d: i64,
+    pc: usize = 0,
+    has_jumped: bool = false,
     instructions: std.array_list.Managed([]const u8),
 
     pub fn init(alloc: Allocator) MicroAssembler {
@@ -59,33 +62,28 @@ const MicroAssembler = struct {
         while (line_iter.next()) |instruction| {
             try ma.addInstructionAndInterpret(instruction);
         }
+        try ma.run();
 
         return ma;
-    }
-    fn setRegisterFromIndex(self: *MicroAssembler, i: usize, value: i64) MicroAssemblerError!void {
-        switch (i) {
-            0 => {
-                self.a = value;
-            },
-            1 => {
-                self.b = value;
-            },
-            2 => {
-                self.c = value;
-            },
-            3 => {
-                self.d = value;
-            },
-            else => return MicroAssemblerError.RegisterOutOfBound,
-        }
     }
 
     pub fn addInstructionAndInterpret(self: *MicroAssembler, instruction: []const u8) !void {
         try self.instructions.append(instruction);
-        try self.interpret(instruction);
     }
 
-    pub fn interpret(self: *MicroAssembler, instruction: []const u8) !void {
+    pub fn run(self: *MicroAssembler) !void {
+        self.pc = 0;
+        while (self.pc < self.instructions.items.len) {
+            try self.interpret(self.instructions.items[self.pc]);
+            if (self.has_jumped) {
+                self.has_jumped = false;
+            } else {
+                self.pc += 1;
+            }
+        }
+    }
+
+    pub fn interpret(self: *MicroAssembler, instruction: []const u8) anyerror!void {
         var iter = std.mem.tokenizeAny(u8, instruction, " ");
         const instruction_str = iter.next() orelse return MicroAssemblerError.BadInput;
         const first = iter.next();
@@ -114,8 +112,13 @@ const MicroAssembler = struct {
 
                 self.sub(dest, value1, value2);
             },
+            .JNE => {
+                const imm = try self.getValueFromString(first.?);
+                const src = try self.getValueFromString(second.?);
+                const dest = try self.getValueFromString(third.?);
 
-            else => {},
+                try self.jne(imm, src, dest);
+            },
         }
     }
     pub fn mov(self: *MicroAssembler, dest: Register, value: i64) void {
@@ -129,6 +132,15 @@ const MicroAssembler = struct {
     pub fn sub(self: *MicroAssembler, dest: Register, a: i64, b: i64) void {
         const r = self.getRegisterPtr(dest);
         r.* = a - b;
+    }
+    pub fn jne(self: *MicroAssembler, inn: i64, a: i64, b: i64) !void {
+        if (a != b) {
+            if (self.instructions.items.len <= inn) {
+                return MicroAssemblerError.JumpOutOfBounds;
+            }
+            self.pc = @intCast(inn);
+            self.has_jumped = true;
+        }
     }
 
     pub fn getRegisterPtr(self: *MicroAssembler, r: Register) *i64 {
@@ -156,6 +168,24 @@ const MicroAssembler = struct {
         }
         return try std.fmt.parseInt(i64, str, 10);
     }
+    fn setRegisterFromIndex(self: *MicroAssembler, i: usize, value: i64) MicroAssemblerError!void {
+        switch (i) {
+            0 => {
+                self.a = value;
+            },
+            1 => {
+                self.b = value;
+            },
+            2 => {
+                self.c = value;
+            },
+            3 => {
+                self.d = value;
+            },
+            else => return MicroAssemblerError.RegisterOutOfBound,
+        }
+    }
+
     pub fn deinit(self: *MicroAssembler) void {
         self.instructions.deinit();
     }
@@ -193,6 +223,82 @@ test "SUB" {
         \\SUB b 15 3
     ;
     const expected = [4]i64{ 0, 12, 21, 12 };
+    try test_case(txt, expected);
+}
+
+test "JNE" {
+    const txt =
+        \\3 5 7 9
+        \\2
+        \\SUB b b 1
+        \\JNE 0 b 0
+    ;
+    const expected = [4]i64{ 3, 0, 7, 9 };
+    try test_case(txt, expected);
+}
+
+test "negative values" {
+    const txt =
+        \\0 -2 -3 -4
+        \\4
+        \\MOV a -1
+        \\SUB b c -3
+        \\ADD d d -1
+        \\JNE 2 d -10
+    ;
+    const expected = [4]i64{ -1, 0, -3, -10 };
+    try test_case(txt, expected);
+}
+
+test "Calculating sum of 1..N" {
+    const txt =
+        \\0 10 0 0
+        \\3
+        \\ADD a a b
+        \\SUB b b 1
+        \\JNE 0 b 0     
+    ;
+    const expected = [4]i64{ 55, 0, 0, 0 };
+    try test_case(txt, expected);
+}
+
+test "nested loops" {
+    const txt =
+        \\1 3 3 7
+        \\9
+        \\MOV a 10
+        \\MOV b 5
+        \\MOV c b
+        \\SUB c c 1
+        \\ADD a a c
+        \\JNE 3 c 0
+        \\SUB b b 1
+        \\JNE 2 b c
+        \\SUB d 0 d
+    ;
+    const expected = [4]i64{ 30, 0, 0, -7 };
+    try test_case(txt, expected);
+}
+
+test "Multiplication and jump over instruction" {
+    const txt =
+        \\0 7 5 3
+        \\13
+        \\ADD a a b
+        \\SUB c c 1
+        \\JNE 0 c 0
+        \\MOV b a
+        \\SUB c d 1
+        \\ADD a a b
+        \\SUB c c 1
+        \\JNE 5 c 0
+        \\SUB b 0 d
+        \\JNE 11 a -105
+        \\MOV a 0
+        \\ADD d d b
+        \\SUB b b b
+    ;
+    const expected = [4]i64{ 105, 0, 0, 0 };
     try test_case(txt, expected);
 }
 
